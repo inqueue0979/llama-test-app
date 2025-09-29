@@ -1,3 +1,5 @@
 pillow
 requests
 llama-cpp-python
+paddlepaddle
+paddleocr

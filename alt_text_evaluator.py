@@ -2,11 +2,11 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from PIL import Image, ImageTk
 import base64
-import io
 import json
 from llama_cpp import Llama
 from llama_cpp.llama_chat_format import Llava15ChatHandler
 import os
+from paddleocr import PaddleOCR
 
 class AltTextEvaluator:
     def __init__(self, root):
@@ -18,6 +18,9 @@ class AltTextEvaluator:
         self.model_path = "models/gemma-3-4b-it-q4_k_m.gguf"  # 사용자가 직접 다운로드할 모델
         self.mmproj_path = "models/mmproj-model-f16.gguf"  # 멀티모달 프로젝터
         self.llm = None
+
+        # PaddleOCR 초기화
+        self.ocr = PaddleOCR(use_textline_orientation=True, lang='korean')
 
         self.setup_ui()
 
@@ -43,6 +46,9 @@ class AltTextEvaluator:
         self.image_label = ttk.Label(image_frame, text="이미지를 선택하세요")
         self.image_label.pack(pady=5)
 
+        # OCR 실행 버튼
+        ttk.Button(image_frame, text="OCR 실행", command=self.run_ocr).pack(pady=(5, 0))
+
         self.selected_image_path = None
 
         # 대체텍스트 입력 영역
@@ -56,11 +62,24 @@ class AltTextEvaluator:
         # 평가 버튼
         ttk.Button(alt_frame, text="평가하기", command=self.evaluate_alt_text).pack(pady=(0, 10))
 
-        # 결과 영역
-        result_frame = ttk.LabelFrame(main_frame, text="평가 결과", padding="5")
-        result_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
+        # OCR 결과 영역
+        ocr_frame = ttk.LabelFrame(main_frame, text="OCR 결과", padding="5")
+        ocr_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
 
-        self.result_text = scrolledtext.ScrolledText(result_frame, height=15, width=80)
+        # OCR 결과 복사 버튼
+        ocr_button_frame = ttk.Frame(ocr_frame)
+        ocr_button_frame.pack(fill=tk.X, pady=(0, 5))
+
+        ttk.Button(ocr_button_frame, text="OCR 결과 복사", command=self.copy_ocr_result).pack(side=tk.RIGHT)
+
+        self.ocr_text = scrolledtext.ScrolledText(ocr_frame, height=8, width=80)
+        self.ocr_text.pack(fill=tk.BOTH, expand=True)
+
+        # 평가 결과 영역
+        result_frame = ttk.LabelFrame(main_frame, text="평가 결과", padding="5")
+        result_frame.grid(row=3, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
+
+        self.result_text = scrolledtext.ScrolledText(result_frame, height=10, width=80)
         self.result_text.pack(fill=tk.BOTH, expand=True)
 
         # 그리드 weight 설정
@@ -70,6 +89,7 @@ class AltTextEvaluator:
         main_frame.columnconfigure(1, weight=1)
         main_frame.rowconfigure(1, weight=1)
         main_frame.rowconfigure(2, weight=1)
+        main_frame.rowconfigure(3, weight=1)
 
     def load_model(self):
         if not os.path.exists(self.model_path):
@@ -135,6 +155,105 @@ class AltTextEvaluator:
         except Exception as e:
             messagebox.showerror("오류", f"이미지 로드 실패: {str(e)}")
 
+    def run_ocr(self, show_ui=True):
+        """OCR 실행 - show_ui=False면 UI 업데이트 없이 결과만 반환"""
+        if not self.selected_image_path:
+            if show_ui:
+                messagebox.showerror("오류", "먼저 이미지를 선택해주세요.")
+            return None
+
+        try:
+            if show_ui:
+                self.ocr_text.delete(1.0, tk.END)
+                self.ocr_text.insert(tk.END, "OCR 실행 중...\n")
+                self.root.update()
+
+            results = self.ocr.predict(self.selected_image_path)
+
+            ocr_result = ""
+            high_confidence_texts = []
+
+            # OCRResult 객체에서 텍스트 추출
+            if results and len(results) > 0:
+                ocr_result_obj = results[0]
+
+                # json 속성에서 rec_texts와 rec_scores 추출
+                if hasattr(ocr_result_obj, 'json') and ocr_result_obj.json:
+                    json_data = ocr_result_obj.json
+                    if 'res' in json_data:
+                        res_data = json_data['res']
+                        texts = res_data.get('rec_texts', [])
+                        scores = res_data.get('rec_scores', [])
+
+                        if texts and scores:
+                            all_texts = []
+
+                            for text, score in zip(texts, scores):
+                                if text and text.strip():
+                                    all_texts.append(f"{text} (신뢰도: {score:.2f})")
+                                    if score >= 0.8:  # 신뢰도 0.8 이상만
+                                        high_confidence_texts.append(text)
+
+                            if high_confidence_texts:
+                                ocr_result += "=== 고신뢰도 텍스트 (0.8 이상) ===\n"
+                                for text in high_confidence_texts:
+                                    ocr_result += f"{text}\n"
+                                ocr_result += "\n=== 전체 텍스트 ===\n"
+                            else:
+                                ocr_result += "=== 신뢰도 0.8 이상인 텍스트가 없습니다 ===\n=== 전체 텍스트 ===\n"
+
+                            for text_with_score in all_texts:
+                                ocr_result += f"{text_with_score}\n"
+                        else:
+                            ocr_result = "텍스트를 찾을 수 없습니다."
+                    else:
+                        ocr_result = "OCR 결과에서 'res' 키를 찾을 수 없습니다."
+                else:
+                    ocr_result = "OCR 결과에서 json 데이터를 찾을 수 없습니다."
+            else:
+                ocr_result = "OCR 결과가 없습니다."
+
+            if show_ui:
+                self.ocr_text.delete(1.0, tk.END)
+                self.ocr_text.insert(tk.END, ocr_result)
+
+            return high_confidence_texts
+
+        except Exception as e:
+            if show_ui:
+                messagebox.showerror("오류", f"OCR 실행 실패: {str(e)}")
+                self.ocr_text.delete(1.0, tk.END)
+                self.ocr_text.insert(tk.END, f"OCR 오류: {str(e)}")
+            return None
+
+    def copy_ocr_result(self):
+        """OCR 결과를 클립보드에 복사"""
+        try:
+            ocr_content = self.ocr_text.get("1.0", tk.END).strip()
+            if not ocr_content:
+                messagebox.showinfo("알림", "복사할 OCR 결과가 없습니다.")
+                return
+
+            # 신뢰도 정보 제거하고 텍스트만 추출
+            lines = ocr_content.split('\n')
+            clean_text = []
+            for line in lines:
+                if line.strip() and not line.startswith("OCR"):
+                    # "(신뢰도: x.xx)" 부분 제거
+                    if " (신뢰도: " in line:
+                        clean_line = line.split(" (신뢰도: ")[0]
+                        clean_text.append(clean_line)
+                    else:
+                        clean_text.append(line)
+
+            final_text = '\n'.join(clean_text)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(final_text)
+            messagebox.showinfo("복사 완료", "OCR 결과가 클립보드에 복사되었습니다.")
+
+        except Exception as e:
+            messagebox.showerror("오류", f"복사 실패: {str(e)}")
+
     def preprocess_image_for_llm(self, image_path):
         """LLM 처리를 위해 이미지를 320x320으로 리사이즈 (성능 향상)"""
         import tempfile
@@ -155,7 +274,7 @@ class AltTextEvaluator:
 
         # 임시 파일로 저장
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
-        new_image.save(temp_file.name, 'JPEG', quality=75)
+        new_image.save(temp_file.name, 'JPEG', quality=60)
 
         return temp_file.name
 
@@ -178,8 +297,25 @@ class AltTextEvaluator:
             return
 
         try:
+            # 평가 전에 OCR 자동 실행
+            self.result_text.delete(1.0, tk.END)
+            self.result_text.insert(tk.END, "OCR 실행 중...\n")
+            self.root.update()
+
+            # OCR 실행하여 고신뢰도 텍스트 가져오기
+            high_confidence_texts = self.run_ocr(show_ui=True)
+
+            self.result_text.insert(tk.END, "평가 시작...\n")
+            self.root.update()
             # 이미지 전처리 (896x896으로 리사이즈)
             processed_image_path = self.preprocess_image_for_llm(self.selected_image_path)
+
+            # OCR 결과를 포함한 프롬프트 구성
+            ocr_info = ""
+            if high_confidence_texts and len(high_confidence_texts) > 0:
+                ocr_info = f"\n\n참고: 이미지에서 OCR로 추출된 고신뢰도 텍스트는 다음과 같습니다: {', '.join(high_confidence_texts)}"
+            else:
+                ocr_info = "\n\n참고: 이미지에서 신뢰도 높은 텍스트를 추출하지 못했습니다."
 
             # 멀티모달 메시지 구성
             messages = [
@@ -193,6 +329,7 @@ class AltTextEvaluator:
 작업 순서:
 1. 이미지를 분석하여 유형을 분류
 2. 사용자가 입력한 대체텍스트가 이미지 내용을 적절히 설명하는지 평가
+3. OCR로 추출된 텍스트 정보가 있다면 이를 참고하여 평가의 정확성을 높이세요
 
 [ 이미지 유형 정의 ]
 1. 정보성 이미지: 본문 내용을 보조하거나 문맥상 중요한 정보를 제공
@@ -217,7 +354,7 @@ class AltTextEvaluator:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": f"이미지를 보고, 다음 대체텍스트를 평가해주세요.\n\n평가할 대체텍스트: \"{alt_text}\"\n\n주의: 이미지 속 글자는 무시하고, 위에 명시된 대체텍스트만 평가하세요."},
+                        {"type": "text", "text": f"이미지를 보고, 다음 대체텍스트를 평가해주세요.\n\n평가할 대체텍스트: \"{alt_text}\"{ocr_info}"},
                         {"type": "image_url", "image_url": {"url": f"file://{processed_image_path}"}}
                     ]
                 }
@@ -264,7 +401,7 @@ class AltTextEvaluator:
 
 def main():
     root = tk.Tk()
-    app = AltTextEvaluator(root)
+    AltTextEvaluator(root)
     root.mainloop()
 
 if __name__ == "__main__":
